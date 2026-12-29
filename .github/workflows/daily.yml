@@ -1,0 +1,124 @@
+name: Daily Metadata Ingest
+
+on:
+  schedule:
+    # 17:15 UTC = 01:15 SGT (UTC+8)
+    - cron: "15 17 * * *"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Optional SGT date YYYY-MM-DD for backfill"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-metadata-ingest
+  cancel-in-progress: false
+
+jobs:
+  daily:
+    name: Fetch Export and Commit JSONL
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout data repository
+        uses: actions/checkout@v4
+        with:
+          path: data
+
+      - name: Checkout code repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/overprint-sg
+          path: code
+          # Read-only deploy key for the private code repository.
+          # When the secret is unset (public code repository), checkout uses GITHUB_TOKEN.
+          ssh-key: ${{ secrets.CODE_REPO_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: code/pnpm-lock.yaml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: code/apps/pipeline/uv.lock
+
+      - name: Install JavaScript dependencies
+        working-directory: code
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: Sync Python dependencies
+        working-directory: code
+        run: uv sync --frozen --directory apps/pipeline
+
+      - name: Run daily pipeline
+        id: status
+        working-directory: code
+        env:
+          DATA_DIR: ${{ github.workspace }}/data
+          OVERPRINT_EXPORT_URL: ${{ vars.OVERPRINT_EXPORT_URL || secrets.OVERPRINT_EXPORT_URL }}
+          EXPORT_TOKEN: ${{ secrets.EXPORT_TOKEN }}
+          INPUT_DATE: ${{ inputs.date }}
+        run: |
+          if [ -n "${INPUT_DATE:-}" ]; then
+            if ! [[ "$INPUT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "::error::date must be YYYY-MM-DD"
+              exit 1
+            fi
+            TARGET_DATE="$INPUT_DATE"
+          else
+            TARGET_DATE="$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone(timedelta(hours=8))) - timedelta(days=1)).strftime("%Y-%m-%d"))')"
+          fi
+          echo "target_date=$TARGET_DATE" >> "$GITHUB_OUTPUT"
+
+          set +e
+          if [ -n "${INPUT_DATE:-}" ]; then
+            pnpm turbo run daily --filter=@overprint/pipeline -- --date "$INPUT_DATE"
+          else
+            pnpm turbo run daily --filter=@overprint/pipeline
+          fi
+          STATUS=$?
+          set -e
+
+          echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push metadata updates
+        if: steps.status.outputs.exit_code == '0' || steps.status.outputs.exit_code == '2'
+        working-directory: data
+        env:
+          TARGET_DATE: ${{ steps.status.outputs.target_date }}
+        run: |
+          if [ ! -d meta ]; then
+            echo "No meta/ directory present; skipping commit."
+            exit 0
+          fi
+
+          git add -- meta/
+          if git diff --cached --quiet; then
+            echo "No changes under meta/; skipping commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "data: update metadata for ${TARGET_DATE}"
+          git push
+
+      - name: Check pipeline exit status
+        env:
+          STATUS: ${{ steps.status.outputs.exit_code }}
+        run: exit "$STATUS"
