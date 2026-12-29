@@ -24,34 +24,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout data repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: data
 
       - name: Checkout code repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ github.repository_owner }}/overprint-sg
           path: code
-          # Read-only deploy key for the private code repository.
-          # When the secret is unset (public code repository), checkout uses GITHUB_TOKEN.
-          ssh-key: ${{ secrets.CODE_REPO_DEPLOY_KEY }}
-          persist-credentials: false
 
+      # Reads the exact pnpm version from the code repository's packageManager field.
       - name: Set up pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
-          version: 12
+          package_json_file: code/package.json
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: "pnpm"
           cache-dependency-path: code/pnpm-lock.yaml
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true

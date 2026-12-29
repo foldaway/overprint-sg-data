@@ -92,12 +92,10 @@ Every line in `meta/{source}/{YYYY}/{MM}.jsonl` is a UTF-8 JSON object validated
 ## 5. Setup Runbook
 
 ### Step A — Create the GitHub Repositories
-1. Create two repositories under the **same GitHub user or organisation** (`<owner>`):
+1. Create two public repositories under the **same GitHub user or organisation** (`<owner>`):
    - `<owner>/overprint-sg` (monorepo code)
-   - `<owner>/overprint-sg-data` (JSONL data and daily workflow)
-   > Both repositories must share the same owner because `daily.yml` checks out `${{ github.repository_owner }}/overprint-sg` alongside `overprint-sg-data`. It pushes data using the built-in `GITHUB_TOKEN` (no Personal Access Token required).
-   >
-   > If `overprint-sg` is **private**, `GITHUB_TOKEN` cannot read it from the data repository. Add a read-only deploy key (Step C.3). If `overprint-sg` is public, skip the deploy key.
+   - `<owner>/overprint-sg-data` (public JSONL data and daily workflow)
+   > Both repositories must share the same owner because `daily.yml` checks out `${{ github.repository_owner }}/overprint-sg` alongside `overprint-sg-data` and pushes using the built-in `GITHUB_TOKEN` (no Personal Access Token required).
 2. Push the monorepo to `<owner>/overprint-sg` (`main` branch).
 3. Initialize `<owner>/overprint-sg-data` by copying everything inside `infra/data-repo/` (including the hidden `.github/` directory) into the root of the data repository:
    ```bash
@@ -158,19 +156,6 @@ Navigate to **Settings → Secrets and variables → Actions** and configure:
 |---|---|---|
 | `EXPORT_TOKEN` | **Repository Secret** (*Secrets* tab) | Bearer token matching the Worker's `EXPORT_TOKEN` secret. |
 | `OVERPRINT_EXPORT_URL` | **Repository Variable** (*Variables* tab; also falls back to *Secrets* if stored there) | Deployed Worker base URL (e.g. `https://overprint-sg-scraper.<subdomain>.workers.dev`) or `/export` URL (`https://.../export`). |
-
-#### 3. Deploy key for a private code repository (skip if `overprint-sg` is public)
-Generate a key pair with no passphrase, add the public key to the code repository as a **read-only** deploy key, store the private key as a data repository secret, then delete both local files:
-```bash
-ssh-keygen -t ed25519 -N "" -C "overprint-sg-data daily checkout" -f ./overprint-deploy-key
-gh repo deploy-key add ./overprint-deploy-key.pub -R <owner>/overprint-sg --title "overprint-sg-data daily checkout"
-gh secret set CODE_REPO_DEPLOY_KEY -R <owner>/overprint-sg-data < ./overprint-deploy-key
-rm ./overprint-deploy-key ./overprint-deploy-key.pub
-```
-
-| Name | Kind | Purpose |
-|---|---|---|
-| `CODE_REPO_DEPLOY_KEY` | Repository Secret on `<owner>/overprint-sg-data` | Private SSH key that `daily.yml` uses to check out the private `overprint-sg` repository (read-only). |
 
 ### Step D — Smoke Test and Manual Backfill
 1. Verify the Worker health check and export endpoint:
