@@ -56,7 +56,7 @@ jobs:
 
       - name: Install JavaScript dependencies
         working-directory: code
-        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+        run: pnpm install --frozen-lockfile
 
       - name: Sync Python dependencies
         working-directory: code
