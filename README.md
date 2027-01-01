@@ -2,8 +2,9 @@
 
 Public metadata records and derived analytical outputs for **Overprint SG**, tracking themes, overused phrases, and media attention across Singapore news outlets over time.
 
-- **Code repository:** `overprint-sg` (`@overprint/scraping-worker`, `@overprint/pipeline`, `@overprint/schema`, `@overprint/web`)
-- **Data repository:** `overprint-sg-data` (seeded from `infra/data-repo/` in the code repository)
+- **Code repository:** [`foldaway/overprint-sg`](https://github.com/foldaway/overprint-sg) (`@overprint/scraping-worker`, `@overprint/pipeline`, `@overprint/schema`)
+- **Data repository:** `foldaway/overprint-sg-data` (this repository: the data, the daily workflow, and these docs)
+- **Collected since:** 2026-12-30 01:00 SGT
 - **What is collected (v1):** Normalized article metadata — headlines (`title`), one-line summaries (`standfirst`), canonical URLs, timestamps, outlet identifiers, section tags, and editorial format classifications. **No full article bodies are stored.**
 
 ---
@@ -55,7 +56,7 @@ Every line in `meta/{source}/{YYYY}/{MM}.jsonl` is a UTF-8 JSON object validated
 | `sections` | `string[]` | No | `minItems: 1`, `uniqueItems: true`, items `minLength: 1` | Distinct section feeds where the article was observed (e.g. `["singapore"]` or `["singapore", "business"]`), union-merged in order of discovery. |
 | `subsection` | `string \| null` | Yes | — | Fine-grained outlet subsection when derivable (e.g. `"courts-crime"` from Straits Times URL paths `/singapore/<subsection>/`), or `null`. |
 | `format` | `string` | No | `"news"` \| `"commentary"` \| `"explainer"` \| `"column"` \| `"lifestyle"` | Editorial format assigned from outlet-specific URL and headline rules (defaults to `"news"`). |
-| `url` | `string` | No | `^https?://` | Canonical HTTP(S) article URL with scheme and hostname lowercased and query string (`?...`) and fragment (`#...`) removed. |
+| `url` | `string` | No | `^https?://` | Canonical article URL: `https` scheme (`http` links are upgraded), hostname lowercased, and query string (`?...`) and fragment (`#...`) removed. |
 | `title` | `string` | No | `minLength: 1` | Single-line plain-text headline (HTML tags stripped, HTML entities decoded, whitespace collapsed and trimmed). |
 | `standfirst` | `string` | No | — | Single-line plain-text summary/excerpt (`""` when the outlet provides none; truncated to the first sentence for full-text feeds). |
 | `published_at` | `string \| null` | Yes | `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$` | Publication timestamp normalized to UTC ISO-8601 (`Z`), or `null` when missing or unparseable in the upstream feed/page. |
@@ -74,8 +75,9 @@ Every line in `meta/{source}/{YYYY}/{MM}.jsonl` is a UTF-8 JSON object validated
 
 ### 4.1 Canonical URL and `id` Generation
 1. Trim whitespace and parse the raw link as an `http:` or `https:` URL.
-2. Strip any query parameters (`url.search = ""`) and fragment (`url.hash = ""`), producing the canonical `url`.
-3. Compute `id = sha1(canonical_url)` as a 40-character lowercase hexadecimal digest.
+2. Upgrade `http:` to `https:`. Feeds can give the same article under both schemes (AsiaOne does), and every outlet serves HTTPS.
+3. Strip any query parameters (`url.search = ""`) and fragment (`url.hash = ""`), producing the canonical `url`.
+4. Compute `id = sha1(canonical_url)` as a 40-character lowercase hexadecimal digest.
 
 ### 4.2 Timezone Handling and Singapore Time (`UTC+8`) Bucketing
 - **Storage in UTC:** `published_at` and `fetched_at` are always stored in UTC (`...Z`).
@@ -84,90 +86,84 @@ Every line in `meta/{source}/{YYYY}/{MM}.jsonl` is a UTF-8 JSON object validated
 
 ### 4.3 Two-Stage Deduplication and Partial-Failure Recovery
 1. **Worker D1 Staging (hourly):** The Cloudflare Worker polls all configured feeds hourly (`0 * * * *`). New articles are inserted with `updated_at = fetched_at`. When an incoming article matches an existing `id` in D1, all first-seen fields (including `fetched_at`) are kept; only when the article appears in a new section is `sections` union-merged and `updated_at` bumped, so the cross-section update is re-exported on that day's run.
-2. **Pipeline JSONL Upsert (daily):** At `01:15` SGT (`17:15` UTC), `.github/workflows/daily.yml` fetches the previous SGT day's records and upserts them by `id` into `meta/{source}/{YYYY}/{MM}.jsonl`. Existing `sections` are union-merged with incoming `sections`, records are sorted deterministically by `(published_at ?? fetched_at, id)` ascending, and files are replaced atomically.
+2. **Pipeline JSONL Upsert (daily):** Scheduled for `01:15` SGT (`17:15` UTC). GitHub often starts scheduled runs several hours late; this does not change the data, because each run fetches a whole SGT day. `.github/workflows/daily.yml` fetches the previous SGT day's records and upserts them by `id` into `meta/{source}/{YYYY}/{MM}.jsonl`. Existing `sections` are union-merged with incoming `sections`, records are sorted deterministically by `(published_at ?? fetched_at, id)` ascending, and files are replaced atomically.
 3. **Missing-source exit code (`2`):** `overprint_pipeline.daily` checks that all 5 expected sources (`cna,st,asiaone,independent,mothership`) yielded at least one record. If one or more outlets return zero records, `daily.py` writes all healthy outlets' JSONL updates and exits with code `2`. `daily.yml` commits and pushes `meta/` changes whenever the exit code is `0` or `2`, then exits with `2` so GitHub Actions alerts the repository owner without discarding healthy outlets' data. Fatal configuration, auth, network, or schema errors exit `1` without committing.
 
 ---
 
 ## 5. Setup Runbook
 
-### Step A — Create the GitHub Repositories
-1. Create two public repositories under the **same GitHub user or organisation** (`<owner>`):
-   - `<owner>/overprint-sg` (monorepo code)
-   - `<owner>/overprint-sg-data` (public JSONL data and daily workflow)
-   > Both repositories must share the same owner because `daily.yml` checks out `${{ github.repository_owner }}/overprint-sg` alongside `overprint-sg-data` and pushes using the built-in `GITHUB_TOKEN` (no Personal Access Token required).
-2. Push the monorepo to `<owner>/overprint-sg` (`main` branch).
-3. Initialize `<owner>/overprint-sg-data` by copying everything inside `infra/data-repo/` (including the hidden `.github/` directory) into the root of the data repository:
+This is the order that works from nothing to the first daily commit. Run `wrangler` commands from `apps/scraping-worker` in a checkout of `overprint-sg` (after `pnpm install`).
+
+### Step A — Repositories
+1. Create two public repositories under the **same owner** (`<owner>`): `<owner>/overprint-sg` (code) and `<owner>/overprint-sg-data` (this repository).
+   > `daily.yml` checks out `${{ github.repository_owner }}/overprint-sg` and pushes data with the built-in `GITHUB_TOKEN`, so no personal access token is needed. This only works when both repositories have the same owner and `overprint-sg` is public.
+2. Push the code to `<owner>/overprint-sg`. This repository already contains `daily.yml`, `README.md` and `LICENSE`.
+
+### Step B — Cloudflare D1
+1. Log in and note your account ID:
    ```bash
-   git clone https://github.com/<owner>/overprint-sg-data.git
-   cp -R /path/to/overprint-sg/infra/data-repo/. overprint-sg-data/
-   cd overprint-sg-data
-   git add .github/workflows/daily.yml LICENSE README.md
-   git commit -m "chore: initialize data repository template"
-   git push -u origin main
+   pnpm exec wrangler login
+   pnpm exec wrangler whoami
    ```
-
-### Step B — Provision Cloudflare D1 and Scraping Worker Secrets
-Run these commands from the `overprint-sg` monorepo root after authenticating Wrangler (`pnpm --filter @overprint/scraping-worker exec wrangler login`):
-
-1. **Create the D1 staging database (`overprint-staging`):**
+   If the account has never used Workers, open **Workers & Pages** in the dashboard once and choose a `workers.dev` subdomain.
+2. Create the database:
    ```bash
-   pnpm --filter @overprint/scraping-worker exec wrangler d1 create overprint-staging
+   pnpm exec wrangler d1 create overprint-staging
    ```
-2. **Update `database_id` in `apps/scraping-worker/wrangler.toml`:**
-   Replace the local placeholder `database_id = "00000000-0000-0000-0000-000000000000"` in `apps/scraping-worker/wrangler.toml` with the UUID printed by `wrangler d1 create`, then commit and push that change to `overprint-sg`.
-3. **Apply `apps/scraping-worker/schema.sql` to remote D1** (and optionally `--local` for local testing):
+3. Put the printed `database_id` into `apps/scraping-worker/wrangler.toml`, in place of the placeholder. Do this **before** step 4: `wrangler d1 execute` finds the database through this file. Commit it on a branch, but do not merge it yet (Step D deploys it).
+4. Create the table and check it:
    ```bash
-   pnpm --filter @overprint/scraping-worker exec wrangler d1 execute overprint-staging --remote --file=./schema.sql
+   pnpm exec wrangler d1 execute overprint-staging --remote --file=./schema.sql
+   pnpm exec wrangler d1 execute overprint-staging --remote --command "SELECT name FROM sqlite_master WHERE type='table'"
    ```
-4. **Configure Worker secrets:**
-   - **Required — `EXPORT_TOKEN`** (shared bearer token authenticating `GET /export?date=YYYY-MM-DD`):
-     ```bash
-     # Generate a strong random token and paste it when prompted (save the same value for Step C):
-     openssl rand -hex 32
-     pnpm --filter @overprint/scraping-worker exec wrangler secret put EXPORT_TOKEN
-     ```
-   - **Optional — `ALERT_WEBHOOK_URL`** (HTTP webhook notified by the hourly cron check when any source records zero items over its alert window: 6 hours, or 12 hours for The Independent Singapore):
-     ```bash
-     pnpm --filter @overprint/scraping-worker exec wrangler secret put ALERT_WEBHOOK_URL
-     ```
-   - **Optional — `USER_AGENT_CONTACT`** (contact email or URL appended to the Worker's `User-Agent` header):
-     ```bash
-     pnpm --filter @overprint/scraping-worker exec wrangler secret put USER_AGENT_CONTACT
-     ```
-5. **Deploy the Worker** (either manually once via `pnpm --filter @overprint/scraping-worker exec wrangler deploy` or automatically via GitHub Actions after Step C) and note its deployed URL (e.g. `https://overprint-sg-scraper.<subdomain>.workers.dev`).
+   The output lists `records` (and `_cf_KV`, which Cloudflare uses internally).
 
-### Step C — Configure GitHub Secrets and Variables
-
-#### 1. On `<owner>/overprint-sg` (Code Repository)
-Navigate to **Settings → Secrets and variables → Actions → Secrets** and add:
-
-| Name | Kind | Purpose |
-|---|---|---|
-| `CLOUDFLARE_API_TOKEN` | Repository Secret | Cloudflare API token with **Workers Scripts: Edit** and **D1: Edit** permissions. |
-| `CLOUDFLARE_ACCOUNT_ID` | Repository Secret | Your 32-character Cloudflare Account ID. |
-
-*(If either secret is not yet configured, `.github/workflows/deploy-scraping-worker.yml` still runs lint, test, and dry-run build checks and emits a `::notice::` skipping the live `wrangler deploy` step.)*
-
-#### 2. On `<owner>/overprint-sg-data` (Data Repository)
-Navigate to **Settings → Secrets and variables → Actions** and configure:
-
-| Name | Kind | Purpose |
-|---|---|---|
-| `EXPORT_TOKEN` | **Repository Secret** (*Secrets* tab) | Bearer token matching the Worker's `EXPORT_TOKEN` secret. |
-| `OVERPRINT_EXPORT_URL` | **Repository Variable** (*Variables* tab; also falls back to *Secrets* if stored there) | Deployed Worker base URL (e.g. `https://overprint-sg-scraper.<subdomain>.workers.dev`) or `/export` URL (`https://.../export`). |
-
-### Step D — Smoke Test and Manual Backfill
-1. Verify the Worker health check and export endpoint:
+### Step C — GitHub secrets for the deploy (on `<owner>/overprint-sg`)
+1. Create a Cloudflare API token from the **Edit Cloudflare Workers** template, and add **Account → D1 → Edit**.
+2. Add the repository secrets:
    ```bash
-   curl -fsS "https://overprint-sg-scraper.<subdomain>.workers.dev/health"
-   curl -fsS -H "Authorization: Bearer <EXPORT_TOKEN>" \
-     "https://overprint-sg-scraper.<subdomain>.workers.dev/export?date=2026-12-16"
+   gh secret set CLOUDFLARE_API_TOKEN  -R <owner>/overprint-sg
+   gh secret set CLOUDFLARE_ACCOUNT_ID -R <owner>/overprint-sg
    ```
-2. Trigger a manual daily workflow run (optionally passing a `YYYY-MM-DD` SGT date for backfill):
+   Without them, `deploy-scraping-worker.yml` still runs lint, test and build, but skips the deploy with a `::notice::`.
+
+### Step D — Deploy the Worker
+Merge the `database_id` change from Step B.3 into `main`. The **Deploy Scraping Worker** workflow deploys `overprint-sg-scraper`, connects the D1 database and sets the hourly cron. Its log shows the URL, for example `https://overprint-sg-scraper.<subdomain>.workers.dev`, and `schedule: 0 * * * *`.
+
+The first scrape runs at the next full hour (UTC). It does not need any of the secrets below.
+
+### Step E — Worker secrets
+```bash
+openssl rand -hex 32                              # prints a random string: this is the EXPORT_TOKEN
+pnpm exec wrangler secret put EXPORT_TOKEN        # paste that string
+pnpm exec wrangler secret put USER_AGENT_CONTACT  # recommended: a contact email for news sites
+pnpm exec wrangler secret put ALERT_WEBHOOK_URL   # optional: called when a source has no new records
+                                                  # for 6 hours (12 for The Independent Singapore)
+```
+`/export` returns 500 until `EXPORT_TOKEN` is set, and 401 for requests without the token after that.
+
+### Step F — Settings on this repository
+```bash
+gh secret   set EXPORT_TOKEN         -R <owner>/overprint-sg-data   # the same string as Step E
+gh variable set OVERPRINT_EXPORT_URL -R <owner>/overprint-sg-data --body "https://overprint-sg-scraper.<subdomain>.workers.dev"
+```
+`OVERPRINT_EXPORT_URL` can be the Worker base URL or its `/export` URL. It is read from *Variables* first and from *Secrets* if not set there.
+
+### Step G — Check, and backfill
+1. After the first full hour:
    ```bash
-   gh workflow run daily.yml -R <owner>/overprint-sg-data -f date=2026-12-16
+   curl -fsS "https://overprint-sg-scraper.<subdomain>.workers.dev/health"   # {"ok":true}
+   pnpm exec wrangler d1 execute overprint-staging --remote \
+     --command "SELECT source, COUNT(*) FROM records GROUP BY source"
    ```
+   `pnpm exec wrangler tail` shows each hourly run (`ingest.done`).
+2. Run the daily job by hand for a `YYYY-MM-DD` SGT date. Use this for the first check, and to backfill a day whose scheduled run failed or was skipped:
+   ```bash
+   gh workflow run daily.yml -R <owner>/overprint-sg-data -f date=YYYY-MM-DD
+   gh run watch -R <owner>/overprint-sg-data
+   ```
+   The first scheduled run fails with exit code `2` when the previous SGT day is before the first scrape: there are no records for that day yet.
 
 ---
 
